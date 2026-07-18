@@ -665,13 +665,17 @@ impl PgReplicationConnection {
     /// CREATE_REPLICATION_SLOT name [TEMPORARY] PHYSICAL [RESERVE_WAL]
     /// CREATE_REPLICATION_SLOT name [TEMPORARY] LOGICAL plugin
     ///   [EXPORT_SNAPSHOT | NOEXPORT_SNAPSHOT | USE_SNAPSHOT | TWO_PHASE]
-    ///   [FAILOVER]
     /// ```
     ///
     /// The snapshot option values are mapped to positional keywords:
     /// - `"export"` → `EXPORT_SNAPSHOT`
     /// - `"nothing"` → `NOEXPORT_SNAPSHOT`
     /// - `"use"` → `USE_SNAPSHOT`
+    ///
+    /// When `failover` is requested the parenthesized option-list grammar is
+    /// emitted instead (`LOGICAL plugin (SNAPSHOT 'nothing', FAILOVER)`),
+    /// because `FAILOVER` exists only in that PostgreSQL 17+ form — the
+    /// positional keyword spelling is a syntax error.
     ///
     /// **Limitations:** Only one of the snapshot/two-phase keywords is allowed
     /// per command for LOGICAL slots. If both `two_phase` and `snapshot` are set `two_phase` takes priority.
@@ -1452,7 +1456,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             sql,
-            "CREATE_REPLICATION_SLOT \"slot\" LOGICAL \"pgoutput\" FAILOVER;"
+            "CREATE_REPLICATION_SLOT \"slot\" LOGICAL \"pgoutput\" (FAILOVER);"
         );
     }
 
@@ -1472,7 +1476,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             sql,
-            "CREATE_REPLICATION_SLOT \"slot\" LOGICAL \"pgoutput\" EXPORT_SNAPSHOT FAILOVER;"
+            "CREATE_REPLICATION_SLOT \"slot\" LOGICAL \"pgoutput\" (SNAPSHOT 'export', FAILOVER);"
         );
     }
 

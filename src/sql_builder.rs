@@ -122,6 +122,7 @@ pub fn build_create_slot_sql(
     parts.push(slot_type.as_str());
 
     let quoted_plugin: String;
+    let option_list: String;
 
     match slot_type {
         SlotType::Physical => {
@@ -136,7 +137,32 @@ pub fn build_create_slot_sql(
             quoted_plugin = quote_ident(plugin)?;
             parts.push(&quoted_plugin);
 
-            if options.two_phase {
+            if options.failover {
+                // FAILOVER exists only in the parenthesized option grammar
+                // (PostgreSQL 17+); appending it as a legacy space-separated
+                // keyword is a syntax error, so every option is emitted
+                // through the option list on this path.
+                let mut opts: Vec<String> = Vec::with_capacity(2);
+                if options.two_phase {
+                    opts.push("TWO_PHASE".to_string());
+                } else if let Some(ref snapshot) = options.snapshot {
+                    match snapshot.as_str() {
+                        "export" | "nothing" | "use" => {
+                            opts.push(format!("SNAPSHOT '{}'", snapshot));
+                        }
+                        other => {
+                            return Err(ReplicationError::config(format!(
+                                "Invalid snapshot option '{}': \
+                                 expected 'export', 'nothing', or 'use'",
+                                other
+                            )));
+                        }
+                    }
+                }
+                opts.push("FAILOVER".to_string());
+                option_list = format!("({})", opts.join(", "));
+                parts.push(&option_list);
+            } else if options.two_phase {
                 parts.push("TWO_PHASE");
             } else if let Some(ref snapshot) = options.snapshot {
                 match snapshot.as_str() {
@@ -151,10 +177,6 @@ pub fn build_create_slot_sql(
                         )));
                     }
                 }
-            }
-
-            if options.failover {
-                parts.push("FAILOVER");
             }
         }
     }
@@ -747,7 +769,7 @@ mod tests {
             build_create_slot_sql("slot", SlotType::Logical, Some("pgoutput"), &opts).unwrap();
         assert_eq!(
             sql,
-            r#"CREATE_REPLICATION_SLOT "slot" LOGICAL "pgoutput" FAILOVER;"#
+            r#"CREATE_REPLICATION_SLOT "slot" LOGICAL "pgoutput" (FAILOVER);"#
         );
     }
 
@@ -762,7 +784,37 @@ mod tests {
             build_create_slot_sql("slot", SlotType::Logical, Some("pgoutput"), &opts).unwrap();
         assert_eq!(
             sql,
-            r#"CREATE_REPLICATION_SLOT "slot" LOGICAL "pgoutput" EXPORT_SNAPSHOT FAILOVER;"#
+            r#"CREATE_REPLICATION_SLOT "slot" LOGICAL "pgoutput" (SNAPSHOT 'export', FAILOVER);"#
+        );
+    }
+
+    #[test]
+    fn create_slot_logical_nothing_with_failover() {
+        let opts = ReplicationSlotOptions {
+            snapshot: Some("nothing".to_string()),
+            failover: true,
+            ..Default::default()
+        };
+        let sql =
+            build_create_slot_sql("slot", SlotType::Logical, Some("pgoutput"), &opts).unwrap();
+        assert_eq!(
+            sql,
+            r#"CREATE_REPLICATION_SLOT "slot" LOGICAL "pgoutput" (SNAPSHOT 'nothing', FAILOVER);"#
+        );
+    }
+
+    #[test]
+    fn create_slot_logical_two_phase_with_failover() {
+        let opts = ReplicationSlotOptions {
+            two_phase: true,
+            failover: true,
+            ..Default::default()
+        };
+        let sql =
+            build_create_slot_sql("slot", SlotType::Logical, Some("pgoutput"), &opts).unwrap();
+        assert_eq!(
+            sql,
+            r#"CREATE_REPLICATION_SLOT "slot" LOGICAL "pgoutput" (TWO_PHASE, FAILOVER);"#
         );
     }
 
