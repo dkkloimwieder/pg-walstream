@@ -52,6 +52,10 @@ pub mod message_types {
     pub const STREAM_PREPARE: u8 = b'p';
 
     pub const HOT_STANDBY_FEEDBACK: u8 = b'h';
+
+    // Primary keepalive of the streaming replication protocol. `next_event`
+    // returns it as `EventType::Keepalive`, and the compact encoding uses this tag.
+    pub const KEEPALIVE: u8 = b'k';
 }
 
 /// PostgreSQL logical replication message types enum

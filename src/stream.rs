@@ -368,6 +368,12 @@ impl ReplicationStreamConfig {
     }
 }
 
+/// One frame of the COPY stream: WAL data, or a keepalive's `wal_end`.
+enum WalFrame {
+    Data(Bytes),
+    Keepalive(XLogRecPtr),
+}
+
 /// Bounded replay: given the configured `stop_at`, return `Some(end_lsn)` when
 /// `event` is a committed-transaction boundary (`Commit` / `StreamCommit` /
 /// `CommitPrepared`) whose `end_lsn` reaches the target, else `None`.
@@ -644,7 +650,11 @@ impl LogicalReplicationStream {
     ///
     /// Handles cancellation, the bounded-replay terminal (CopyDone-once + `StreamStopped`), throttled feedback, and keepalives internally. Returns the full `'w'` CopyData buffer (1-byte tag + 24-byte header + payload).
     /// Shared by [`next_event`](Self::next_event) and [`next_raw_event`](Self::next_raw_event).
-    async fn next_wal_frame(&mut self, cancellation_token: &CancellationToken) -> Result<Bytes> {
+    async fn next_wal_frame(
+        &mut self,
+        cancellation_token: &CancellationToken,
+        keepalives: bool,
+    ) -> Result<WalFrame> {
         loop {
             // Check cancellation before processing.
             if cancellation_token.is_cancelled() {
@@ -682,10 +692,14 @@ impl LogicalReplicationStream {
             }
 
             match data[0] {
-                b'w' => return Ok(data),
+                b'w' => return Ok(WalFrame::Data(data)),
                 b'k' => {
-                    // Keepalive message — handled internally.
-                    self.process_keepalive_message(&data).await?;
+                    // Keepalive message — handled internally, and returned to a
+                    // caller that asked for keepalives.
+                    let wal_end = self.process_keepalive_message(&data).await?;
+                    if keepalives {
+                        return Ok(WalFrame::Keepalive(wal_end));
+                    }
                 }
                 other => {
                     warn!("Received unknown message type: {}", other as char);
@@ -752,7 +766,18 @@ impl LogicalReplicationStream {
     ) -> Result<ChangeEvent> {
         // Loop until we get a valid event or encounter an error/cancellation
         loop {
-            let data = self.next_wal_frame(cancellation_token).await?;
+            let data = match self.next_wal_frame(cancellation_token, true).await? {
+                WalFrame::Data(data) => data,
+                WalFrame::Keepalive(wal_end) => {
+                    return Ok(ChangeEvent {
+                        event_type: EventType::Keepalive {
+                            wal_end: Lsn::new(wal_end),
+                        },
+                        lsn: Lsn::new(wal_end),
+                        metadata: None,
+                    });
+                }
+            };
             // 'w' WAL data message (zero-copy: Bytes slicing avoids copies).
             if let Some(event) = self.process_wal_message(data)? {
                 // Bounded replay: if this event is a commit boundary that reaches
@@ -817,7 +842,9 @@ impl LogicalReplicationStream {
         &mut self,
         cancellation_token: &CancellationToken,
     ) -> Result<RawXLogData> {
-        let data = self.next_wal_frame(cancellation_token).await?;
+        let WalFrame::Data(data) = self.next_wal_frame(cancellation_token, false).await? else {
+            unreachable!("next_wal_frame returns a keepalive only when asked");
+        };
         let raw = self.decode_raw_frame(data)?;
 
         // Transport-level bounded replay: arm the terminal when this message's wal_end reaches the configured stop LSN. The next `next_wal_frame` call sends CopyDone once and returns StreamStopped. Armed here (not in the decoder) so the decoder stays policy-free and the typed path can reuse it; mirrors how `next_event` arms the commit-boundary stop.
@@ -1120,7 +1147,7 @@ impl LogicalReplicationStream {
     }
 
     /// Process a keepalive message
-    async fn process_keepalive_message(&mut self, data: &[u8]) -> Result<()> {
+    async fn process_keepalive_message(&mut self, data: &[u8]) -> Result<XLogRecPtr> {
         let keepalive = parse_keepalive_message(data)?;
 
         debug!(
@@ -1135,7 +1162,7 @@ impl LogicalReplicationStream {
             self.send_feedback().await?;
         }
 
-        Ok(())
+        Ok(keepalive.wal_end)
     }
 
     /// Convert a logical replication message to a ChangeEvent
@@ -7638,6 +7665,36 @@ mod tests {
         let raw = stream.next_raw_event(&token).await.unwrap();
         assert_eq!(raw.wal_end, Lsn::new(0x2000));
         assert_eq!(stream.state.last_received_lsn, 0x2000);
+    }
+
+    #[cfg(feature = "rustls-tls")]
+    #[tokio::test]
+    async fn next_event_returns_keepalive_then_wal() {
+        // The typed path returns a keepalive as an event with its wal_end, so a
+        // consumer of an idle database sees the server's position. The raw path
+        // above still consumes it internally.
+        let mut ka = vec![b'k'];
+        ka.extend_from_slice(&0x1500u64.to_be_bytes()); // wal_end
+        ka.extend_from_slice(&0i64.to_be_bytes()); // timestamp
+        ka.push(0u8); // reply_requested = false
+        let payload = build_begin_payload(0x2000, 1);
+        let wal = bytes::Bytes::from(build_wal_message(0x1000, 0x2000, &payload));
+        let mut stream =
+            create_test_stream_with_frames(create_test_config(), vec![bytes::Bytes::from(ka), wal]);
+        let token = CancellationToken::new();
+
+        let keepalive = stream.next_event(&token).await.unwrap();
+        assert_eq!(
+            keepalive.event_type,
+            EventType::Keepalive {
+                wal_end: Lsn::new(0x1500)
+            }
+        );
+        assert_eq!(keepalive.lsn, Lsn::new(0x1500));
+        assert_eq!(stream.state.last_received_lsn, 0x1500);
+
+        let begin = stream.next_event(&token).await.unwrap();
+        assert!(matches!(begin.event_type, EventType::Begin { .. }));
     }
 
     #[cfg(feature = "rustls-tls")]

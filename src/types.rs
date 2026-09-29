@@ -519,6 +519,12 @@ pub enum EventType {
     },
     /// Streaming transaction stop (end of current segment)
     StreamStop,
+    /// Primary keepalive with the server's sent position `wal_end`, which is
+    /// also the event's `lsn`. It can arrive between the messages of a
+    /// transaction, so a consumer confirms it only outside a transaction.
+    Keepalive {
+        wal_end: Lsn,
+    },
     /// Streaming transaction commit (final commit of streamed transaction)
     StreamCommit {
         transaction_id: u32,
@@ -1267,6 +1273,7 @@ impl ChangeEvent {
             EventType::Commit { .. } => "commit",
             EventType::StreamStart { .. } => "stream_start",
             EventType::StreamStop => "stream_stop",
+            EventType::Keepalive { .. } => "keepalive",
             EventType::StreamCommit { .. } => "stream_commit",
             EventType::StreamAbort { .. } => "stream_abort",
             EventType::Relation { .. } => "relation",
@@ -1414,6 +1421,10 @@ impl ChangeEvent {
             }
             EventType::StreamStop => {
                 buf.extend_from_slice(&[message_types::STREAM_STOP]);
+            }
+            EventType::Keepalive { wal_end } => {
+                buf.extend_from_slice(&[message_types::KEEPALIVE]);
+                buf.extend_from_slice(&wal_end.0.to_be_bytes());
             }
             EventType::StreamCommit {
                 transaction_id,
@@ -1718,6 +1729,9 @@ impl ChangeEvent {
                 }
             }
             message_types::STREAM_STOP => EventType::StreamStop,
+            message_types::KEEPALIVE => EventType::Keepalive {
+                wal_end: Lsn(reader.read_u64()?),
+            },
             message_types::STREAM_COMMIT => {
                 let transaction_id = reader.read_u32()?;
                 let commit_lsn = Lsn(reader.read_u64()?);
@@ -2526,6 +2540,17 @@ mod tests {
     // --- Encode / Decode round-trip tests ---
 
     /// Helper: encode a ChangeEvent, then decode it and assert equality.
+    #[test]
+    fn test_keepalive_encode_decode_round_trip() {
+        assert_encode_decode_round_trip(&ChangeEvent {
+            event_type: EventType::Keepalive {
+                wal_end: Lsn::new(0x1500),
+            },
+            lsn: Lsn::new(0x1500),
+            metadata: None,
+        });
+    }
+
     fn assert_encode_decode_round_trip(event: &ChangeEvent) {
         let mut buf = BytesMut::new();
         event.encode(&mut buf);
