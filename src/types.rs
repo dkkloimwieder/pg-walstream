@@ -636,6 +636,10 @@ pub enum EventType {
     },
     /// Streaming transaction stop (end of current segment)
     StreamStop,
+    /// Primary keepalive with the server's sent position `wal_end`, which is
+    /// also the event's `lsn`. It can arrive between the messages of a
+    /// transaction, so a consumer confirms it only outside a transaction.
+    Keepalive { wal_end: Lsn },
     /// Streaming transaction commit (final commit of streamed transaction)
     StreamCommit {
         transaction_id: u32,
@@ -1468,6 +1472,7 @@ impl ChangeEvent {
             EventType::Commit { .. } => "commit",
             EventType::StreamStart { .. } => "stream_start",
             EventType::StreamStop => "stream_stop",
+            EventType::Keepalive { .. } => "keepalive",
             EventType::StreamCommit { .. } => "stream_commit",
             EventType::StreamAbort { .. } => "stream_abort",
             EventType::Relation { .. } => "relation",
@@ -2337,6 +2342,7 @@ mod tests {
             | EventType::Update { .. }
             | EventType::Delete { .. }
             | EventType::Truncate { .. }
+            | EventType::Keepalive { .. }
             | EventType::StreamStart { .. }
             | EventType::StreamStop
             | EventType::StreamAbort { .. }

@@ -723,6 +723,12 @@ impl ReplicationStreamConfig {
     }
 }
 
+/// One frame of the COPY stream: WAL data, or a keepalive's `wal_end`.
+enum WalFrame {
+    Data(Bytes),
+    Keepalive(XLogRecPtr),
+}
+
 /// Bounded replay: given the configured `stop_at`, return `Some(end_lsn)` when
 /// `event` is a committed-transaction boundary (`Commit` / `StreamCommit` /
 /// `CommitPrepared`) whose `end_lsn` reaches the target, else `None`.
@@ -1110,9 +1116,9 @@ impl LogicalReplicationStream {
         Ok(())
     }
 
-    /// Pump the COPY stream until the next XLogData (`'w'`) frame arrives.
+    /// Pump the COPY stream until the next XLogData (`'w'`) frame or requested keepalive arrives.
     ///
-    /// Handles cancellation, the bounded-replay terminal (CopyDone-once + `StreamStopped`), throttled feedback, and keepalives internally. Returns the full `'w'` CopyData buffer (1-byte tag + 24-byte header + payload).
+    /// Handles cancellation, the bounded-replay terminal (CopyDone-once + `StreamStopped`), throttled feedback, and keepalive processing. Data frames contain the full `'w'` CopyData buffer (1-byte tag + 24-byte header + payload).
     /// Shared by [`next_event`](Self::next_event) and [`next_raw_event`](Self::next_raw_event).
     ///
     /// With a `boundary`, returns `Ok(None)` instead of any frame whose commit position is at or past it, holding that frame for the next read, and once a keepalive shows every commit below it delivered.
@@ -1120,7 +1126,8 @@ impl LogicalReplicationStream {
         &mut self,
         cancellation_token: &CancellationToken,
         boundary: Option<Lsn>,
-    ) -> Result<Option<Bytes>> {
+        keepalives: bool,
+    ) -> Result<Option<WalFrame>> {
         loop {
             // Check cancellation before processing.
             if cancellation_token.is_cancelled() {
@@ -1133,7 +1140,7 @@ impl LogicalReplicationStream {
                 if boundary.is_some_and(|b| held.commit_lsn >= b) {
                     return Ok(None);
                 }
-                return Ok(self.held.take().map(|held| held.frame));
+                return Ok(self.held.take().map(|held| WalFrame::Data(held.frame)));
             }
             if boundary.is_some_and(|b| self.keepalive_wal_end >= b) {
                 return Ok(None);
@@ -1186,11 +1193,15 @@ impl LogicalReplicationStream {
                             }
                         }
                     }
-                    return Ok(Some(data));
+                    return Ok(Some(WalFrame::Data(data)));
                 }
                 b'k' => {
-                    // Keepalive message — handled internally.
-                    self.process_keepalive_message(&data).await?;
+                    // Keepalive message — handled internally, and returned to a
+                    // caller that asked for keepalives.
+                    let wal_end = self.process_keepalive_message(&data).await?;
+                    if keepalives && self.replay_stop.reached().is_none() {
+                        return Ok(Some(WalFrame::Keepalive(wal_end)));
+                    }
                 }
                 other => {
                     warn!("Received unknown message type: {}", other as char);
@@ -1203,7 +1214,8 @@ impl LogicalReplicationStream {
     ///
     /// This is the core method for retrieving individual change events from PostgreSQL.
     /// It handles WAL messages, keepalive messages, and automatically sends feedback
-    /// to PostgreSQL when appropriate.
+    /// to PostgreSQL when appropriate. Primary keepalives are returned as
+    /// [`EventType::Keepalive`] with their `wal_end` as the event's LSN.
     ///
     /// For production use, consider using `next_event_with_retry()` which adds automatic
     /// retry and recovery logic, or use `into_stream()` for an iterator-like interface.
@@ -1282,8 +1294,23 @@ impl LogicalReplicationStream {
     ) -> Result<Option<ChangeEvent>> {
         // Loop until we get a valid event or encounter an error/cancellation
         loop {
-            let Some(data) = self.next_wal_frame(cancellation_token, boundary).await? else {
-                return Ok(None);
+            // Boundary reads retain their keepalive-based completion semantics.
+            let data = match self
+                .next_wal_frame(cancellation_token, boundary, boundary.is_none())
+                .await?
+            {
+                Some(WalFrame::Data(data)) => data,
+                Some(WalFrame::Keepalive(wal_end)) => {
+                    return Ok(Some(ChangeEvent {
+                        event_type: EventType::Keepalive {
+                            wal_end: Lsn::new(wal_end),
+                        },
+                        lsn: Lsn::new(wal_end),
+                        metadata: None,
+                        xid: None,
+                    }));
+                }
+                None => return Ok(None),
             };
             // 'w' WAL data message (zero-copy: Bytes slicing avoids copies).
             if let Some(event) = self.process_wal_message(data)? {
@@ -1299,7 +1326,7 @@ impl LogicalReplicationStream {
         }
     }
 
-    /// Like [`next_event`](Self::next_event), but returns the **undecoded** XLogData payload instead of a parsed `ChangeEvent`. Keepalives, feedback throttling, cancellation, and the bounded-replay terminal are handled identically; only pgoutput decoding is skipped — bring your own decoder.
+    /// Like [`next_event`](Self::next_event), but returns the **undecoded** XLogData payload instead of a parsed `ChangeEvent`. Keepalives are consumed internally; feedback throttling, cancellation, and the bounded-replay terminal are handled as in the typed path. pgoutput decoding is skipped — bring your own decoder.
     ///
     /// Ack progress after durable processing by advancing the applied LSN: `stream.shared_lsn_feedback.update_applied_lsn(raw.wal_end.value())`. There is no auto-ack and no retry/recovery on this path (that is the point — you own restart semantics), so wrap reconnection yourself if you need it.
     ///
@@ -1349,8 +1376,10 @@ impl LogicalReplicationStream {
         &mut self,
         cancellation_token: &CancellationToken,
     ) -> Result<RawXLogData> {
-        let Some(data) = self.next_wal_frame(cancellation_token, None).await? else {
-            unreachable!("a read without a boundary never stops at one");
+        let Some(WalFrame::Data(data)) =
+            self.next_wal_frame(cancellation_token, None, false).await?
+        else {
+            unreachable!("a raw read returns only WAL data");
         };
         let raw = self.decode_raw_frame(data)?;
 
@@ -1839,7 +1868,7 @@ impl LogicalReplicationStream {
     }
 
     /// Process a keepalive message
-    async fn process_keepalive_message(&mut self, data: &[u8]) -> Result<()> {
+    async fn process_keepalive_message(&mut self, data: &[u8]) -> Result<XLogRecPtr> {
         let keepalive = parse_keepalive_message(data)?;
 
         debug!(
@@ -1883,7 +1912,7 @@ impl LogicalReplicationStream {
             self.send_feedback().await?;
         }
 
-        Ok(())
+        Ok(keepalive.wal_end)
     }
 
     /// Fetch the consumer's flushed/applied LSNs from the shared tracker, each capped
@@ -2752,7 +2781,15 @@ impl EventStream {
         }
         self.park_if_recovering(Some(boundary));
         if let Some(result) = self.resume_parked_poll().await {
-            return Ok(result?.and_then(|event| self.deliver_unless_past(event, boundary)));
+            let event = result?;
+            // An unbounded poll can return a keepalive. A boundary read consumes
+            // it internally and checks the position remembered by that read.
+            if !event
+                .as_ref()
+                .is_some_and(|event| matches!(event.event_type, EventType::Keepalive { .. }))
+            {
+                return Ok(event.and_then(|event| self.deliver_unless_past(event, boundary)));
+            }
         }
         let inner = self
             .state
@@ -9454,6 +9491,13 @@ pub(crate) mod tests {
         let frames = vec![begin(u64::MAX), keepalive(u64::MAX), begin(0x10)];
         let mut stream = create_test_stream_with_frames(create_test_config(), frames);
         assert_eq!(next_commit(&mut stream).await, Some(Lsn::new(u64::MAX)));
+        let event = stream.next_event(&CancellationToken::new()).await.unwrap();
+        assert_eq!(
+            event.event_type,
+            EventType::Keepalive {
+                wal_end: Lsn::new(u64::MAX)
+            }
+        );
         assert_eq!(next_commit(&mut stream).await, Some(Lsn::new(0x10)));
     }
 
@@ -9777,6 +9821,108 @@ pub(crate) mod tests {
         let raw = stream.next_raw_event(&token).await.unwrap();
         assert_eq!(raw.wal_end, Lsn::new(0x2000));
         assert_eq!(stream.state.last_received_lsn, 0x2000);
+    }
+
+    #[tokio::test]
+    async fn next_event_returns_keepalive_then_wal() {
+        // The typed path returns a keepalive as an event with its wal_end, so a
+        // consumer of an idle database sees the server's position. The raw path
+        // above still consumes it internally.
+        let mut ka = vec![b'k'];
+        ka.extend_from_slice(&0x1500u64.to_be_bytes()); // wal_end
+        ka.extend_from_slice(&0i64.to_be_bytes()); // timestamp
+        ka.push(0u8); // reply_requested = false
+        let payload = build_begin_payload(0x2000, 1);
+        let wal = bytes::Bytes::from(build_wal_message(0x1000, 0x2000, &payload));
+        let mut stream =
+            create_test_stream_with_frames(create_test_config(), vec![bytes::Bytes::from(ka), wal]);
+        let token = CancellationToken::new();
+
+        let keepalive = stream.next_event(&token).await.unwrap();
+        assert_eq!(
+            keepalive.event_type,
+            EventType::Keepalive {
+                wal_end: Lsn::new(0x1500)
+            }
+        );
+        assert_eq!(keepalive.lsn, Lsn::new(0x1500));
+        assert_eq!(stream.state.last_received_lsn, 0x1500);
+
+        let begin = stream.next_event(&token).await.unwrap();
+        assert!(matches!(begin.event_type, EventType::Begin { .. }));
+    }
+
+    #[tokio::test]
+    async fn boundary_read_consumes_a_parked_keepalive() {
+        for wal_end in [0x150, 0x200] {
+            let stream = create_test_stream_with_frames(
+                create_test_config(),
+                vec![keepalive(wal_end), begin(0x180), begin(0x300)],
+            );
+            let mut events = stream.into_stream(CancellationToken::new());
+            // Arrange a read started by poll_next and resumed by next_event_before.
+            events.state.start_poll(&CancellationToken::new(), None);
+            let event = events.next_event_before(Lsn::new(0x200)).await.unwrap();
+            if wal_end < 0x200 {
+                assert_eq!(
+                    event.unwrap().event_type.commit_lsn(),
+                    Some(Lsn::new(0x180))
+                );
+                assert!(events
+                    .next_event_before(Lsn::new(0x200))
+                    .await
+                    .unwrap()
+                    .is_none());
+            } else {
+                assert!(event.is_none());
+                assert!(events
+                    .next_event_before(Lsn::new(0x200))
+                    .await
+                    .unwrap()
+                    .is_none());
+                assert_eq!(
+                    events.next_event().await.unwrap().event_type.commit_lsn(),
+                    Some(Lsn::new(0x180))
+                );
+            }
+            assert_eq!(
+                events.next_event().await.unwrap().event_type.commit_lsn(),
+                Some(Lsn::new(0x300))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn event_stream_returns_keepalives_through_both_interfaces() {
+        use futures::StreamExt;
+
+        let stream = create_test_stream_with_frames(
+            create_test_config(),
+            vec![keepalive(0x1500), keepalive(0x1600), begin(0x2000)],
+        );
+        let mut events = stream.into_stream(CancellationToken::new());
+        let first = events.next_event().await.unwrap();
+        assert_eq!(
+            first.event_type,
+            EventType::Keepalive {
+                wal_end: Lsn::new(0x1500)
+            }
+        );
+        assert_eq!(first.lsn, Lsn::new(0x1500));
+        assert_eq!(first.metadata, None);
+        assert_eq!(first.xid, None);
+        let second = events.next().await.unwrap().unwrap();
+        assert_eq!(
+            second.event_type,
+            EventType::Keepalive {
+                wal_end: Lsn::new(0x1600)
+            }
+        );
+        assert_eq!(second.lsn, Lsn::new(0x1600));
+        assert!(matches!(
+            events.next_event().await.unwrap().event_type,
+            EventType::Begin { .. }
+        ));
     }
 
     #[tokio::test]
