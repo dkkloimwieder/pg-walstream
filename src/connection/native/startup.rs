@@ -12,6 +12,7 @@ use super::wire;
 use crate::error::ReplicationError;
 use bytes::BytesMut;
 use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
@@ -235,13 +236,18 @@ pub async fn connect(info: &ConnInfo) -> Result<(Transport, i32, BytesMut), Repl
 async fn connect_inner(info: &ConnInfo) -> Result<(Transport, i32, BytesMut), ReplicationError> {
     let addr = format!("{}:{}", info.host, info.port);
 
+    // Refuse invalid client credentials before TLS negotiation can fall back to plaintext.
+    let tls_config =
+        (info.sslmode != SslMode::Disable && info.send_client_cert && info.sslcert.is_some())
+            .then(|| build_tls_config(info))
+            .transpose()?;
     let tcp = tcp_connect(&addr, info).await?;
 
     let mut transport = match info.sslmode {
         SslMode::Disable => Transport::Plain(tcp),
         SslMode::Prefer | SslMode::Allow => {
             // For prefer/allow: attempt TLS, but fall back to a new plaintext.
-            match negotiate_tls(tcp, info).await {
+            match negotiate_tls(tcp, info, tls_config).await {
                 Ok(t) => t,
                 Err(e) => {
                     tracing::debug!("TLS negotiation failed, falling back to plain: {e}");
@@ -250,7 +256,7 @@ async fn connect_inner(info: &ConnInfo) -> Result<(Transport, i32, BytesMut), Re
                 }
             }
         }
-        _ => negotiate_tls(tcp, info).await?,
+        _ => negotiate_tls(tcp, info, tls_config).await?,
     };
 
     // Perform startup + auth
@@ -380,11 +386,15 @@ fn configure_tcp_user_timeout(_tcp: &TcpStream, info: &ConnInfo) {
 /// - **Postgres** (default): Send SSLRequest, wait for `'S'`/`'N'`, then handshake.
 /// - **Direct** (PG 17+): Skip SSLRequest, send TLS ClientHello immediately with
 ///   ALPN `"postgresql"`. Falls back to standard negotiation on failure.
-async fn negotiate_tls(tcp: TcpStream, info: &ConnInfo) -> Result<Transport, ReplicationError> {
+async fn negotiate_tls(
+    tcp: TcpStream,
+    info: &ConnInfo,
+    tls_config: Option<rustls::ClientConfig>,
+) -> Result<Transport, ReplicationError> {
     if info.sslnegotiation == SslNegotiation::Direct {
         // Direct mode: attempt TLS handshake immediately with ALPN.
         // On failure, fall back to standard SSLRequest negotiation with a fresh connection.
-        match negotiate_tls_direct(tcp, info).await {
+        match negotiate_tls_direct(tcp, info, tls_config.clone()).await {
             Ok(transport) => return Ok(transport),
             Err(e) => {
                 tracing::debug!(
@@ -394,18 +404,19 @@ async fn negotiate_tls(tcp: TcpStream, info: &ConnInfo) -> Result<Transport, Rep
                 // Open a new one for the standard SSLRequest fallback.
                 let addr = format!("{}:{}", info.host, info.port);
                 let tcp = tcp_connect(&addr, info).await?;
-                return negotiate_tls_standard(tcp, info).await;
+                return negotiate_tls_standard(tcp, info, tls_config).await;
             }
         }
     }
 
-    negotiate_tls_standard(tcp, info).await
+    negotiate_tls_standard(tcp, info, tls_config).await
 }
 
 /// Standard PostgreSQL TLS negotiation via SSLRequest.
 async fn negotiate_tls_standard(
     mut tcp: TcpStream,
     info: &ConnInfo,
+    tls_config: Option<rustls::ClientConfig>,
 ) -> Result<Transport, ReplicationError> {
     // Send SSLRequest
     let ssl_req = wire::build_ssl_request();
@@ -417,7 +428,7 @@ async fn negotiate_tls_standard(
     match response {
         b'S' => {
             // Server supports SSL — do the handshake
-            let tls_config = build_tls_config(info)?;
+            let tls_config = tls_config.map_or_else(|| build_tls_config(info), Ok)?;
             let connector = TlsConnector::from(Arc::new(tls_config));
 
             let server_name = rustls::pki_types::ServerName::try_from(info.host.as_str())
@@ -469,8 +480,9 @@ async fn negotiate_tls_standard(
 async fn negotiate_tls_direct(
     tcp: TcpStream,
     info: &ConnInfo,
+    tls_config: Option<rustls::ClientConfig>,
 ) -> Result<Transport, ReplicationError> {
-    let mut tls_config = build_tls_config(info)?;
+    let mut tls_config = tls_config.map_or_else(|| build_tls_config(info), Ok)?;
 
     // Set ALPN to "postgresql" — this is how the server distinguishes a direct
     // TLS PostgreSQL connection from other protocols.
@@ -506,59 +518,62 @@ fn log_negotiated_suite(tls_stream: &tokio_rustls::client::TlsStream<TcpStream>)
 
 /// Build a rustls `ClientConfig` based on the sslmode.
 fn build_tls_config(info: &ConnInfo) -> Result<rustls::ClientConfig, ReplicationError> {
-    let provider = crypto_provider();
+    let builder = rustls::ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| {
+            ReplicationError::permanent_connection(format!(
+                "Failed to configure TLS protocol versions: {e}"
+            ))
+        })?;
 
-    match info.sslmode {
+    let builder = match info.sslmode {
         SslMode::VerifyFull => {
             // Full verification: check cert chain + hostname
             let root_store = build_root_store(info.sslrootcert.as_deref())?;
-            let config = rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .map_err(|e| {
-                    ReplicationError::permanent_connection(format!(
-                        "Failed to configure TLS protocol versions: {e}"
-                    ))
-                })?
-                .with_root_certificates(root_store)
-                .with_no_client_auth();
-            Ok(config)
+            builder.with_root_certificates(root_store)
         }
         SslMode::VerifyCa => {
             // Verify cert chain but NOT hostname.
             let root_store = build_root_store(info.sslrootcert.as_deref())?;
-            let verifier = NoHostnameVerifier::new(root_store, provider.clone());
-
-            let config = rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .map_err(|e| {
-                    ReplicationError::permanent_connection(format!(
-                        "Failed to configure TLS protocol versions: {e}"
-                    ))
-                })?
+            let verifier =
+                NoHostnameVerifier::new(root_store, Arc::clone(builder.crypto_provider()));
+            builder
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(verifier))
-                .with_no_client_auth();
-            Ok(config)
         }
         SslMode::Require | SslMode::Prefer | SslMode::Allow => {
             // Encrypt but skip certificate verification entirely.
             // This matches libpq's `sslmode=require` behavior.
-            let config = rustls::ClientConfig::builder_with_provider(provider.clone())
-                .with_safe_default_protocol_versions()
-                .map_err(|e| {
-                    ReplicationError::permanent_connection(format!(
-                        "Failed to configure TLS protocol versions: {e}"
-                    ))
-                })?
+            let verifier = NoVerification(Arc::clone(builder.crypto_provider()));
+            builder
                 .dangerous()
-                .with_custom_certificate_verifier(Arc::new(NoVerification(provider)))
-                .with_no_client_auth();
-            Ok(config)
+                .with_custom_certificate_verifier(Arc::new(verifier))
         }
         SslMode::Disable => {
             unreachable!("TLS config not needed when sslmode=disable")
         }
+    };
+
+    let (true, Some(cert_path), Some(key_path)) =
+        (info.send_client_cert, &info.sslcert, &info.sslkey)
+    else {
+        return Ok(builder.with_no_client_auth());
+    };
+    let cert_chain = CertificateDer::pem_file_iter(cert_path)
+        .and_then(|certs| certs.collect::<Result<Vec<_>, _>>())
+        .map_err(|e| {
+            ReplicationError::config(format!("Failed to read sslcert file '{cert_path}': {e}"))
+        })?;
+    if cert_chain.is_empty() {
+        return Err(ReplicationError::config(format!(
+            "No certificates found in sslcert file '{cert_path}'"
+        )));
     }
+    let key = PrivateKeyDer::from_pem_file(key_path)
+        .map_err(|e| ReplicationError::config(format!("Failed to read sslkey file: {e}")))?;
+    builder.with_client_auth_cert(cert_chain, key).map_err(|e| {
+        ReplicationError::config(format!("Failed to configure sslcert and sslkey: {e}"))
+    })
 }
 
 /// Build a `RootCertStore` from available certificate sources.
@@ -909,6 +924,9 @@ mod tests {
             dbname: "test".to_string(),
             sslmode,
             sslrootcert,
+            sslcert: None,
+            sslkey: None,
+            send_client_cert: true,
             sslnegotiation: super::super::conninfo::SslNegotiation::Postgres,
             replication: super::super::conninfo::ReplicationMode::None,
             connect_timeout: 0,

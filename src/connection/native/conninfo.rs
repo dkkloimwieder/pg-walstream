@@ -15,6 +15,9 @@ pub struct ConnInfo {
     pub dbname: String,
     pub sslmode: SslMode,
     pub sslrootcert: Option<String>,
+    pub sslcert: Option<String>,
+    pub sslkey: Option<String>,
+    pub(super) send_client_cert: bool,
     /// TLS negotiation mode. `Postgres` (default) uses the standard SSLRequest, round-trip; `Direct` skips it for PostgreSQL 17+ (saves one round-trip).
     pub sslnegotiation: SslNegotiation,
     pub replication: ReplicationMode,
@@ -94,6 +97,9 @@ impl std::fmt::Debug for ConnInfo {
             .field("dbname", &self.dbname)
             .field("sslmode", &self.sslmode)
             .field("sslrootcert", &self.sslrootcert)
+            .field("sslcert", &self.sslcert)
+            .field("sslkey", &self.sslkey.as_ref().map(|_| "<REDACTED>"))
+            .field("send_client_cert", &self.send_client_cert)
             .field("sslnegotiation", &self.sslnegotiation)
             .field("replication", &self.replication)
             .field("connect_timeout", &self.connect_timeout)
@@ -127,7 +133,11 @@ impl ConnInfo {
             ));
         }
 
-        Ok(info)
+        match (&info.sslcert, &info.sslkey) {
+            (Some(_), None) => Err(ReplicationError::config("sslcert requires sslkey")),
+            (None, Some(_)) => Err(ReplicationError::config("sslkey requires sslcert")),
+            _ => Ok(info),
+        }
     }
 
     fn parse_uri(uri: &str) -> Result<Self, ReplicationError> {
@@ -231,6 +241,9 @@ impl ConnInfo {
         let mut sslmode_explicit = false;
         let mut replication = ReplicationMode::None;
         let mut sslrootcert: Option<String> = None;
+        let mut sslcert = None;
+        let mut sslkey = None;
+        let mut send_client_cert = true;
         let mut sslnegotiation = SslNegotiation::Postgres;
         let mut connect_timeout: u64 = 0;
         let mut keepalives = true;
@@ -253,6 +266,9 @@ impl ConnInfo {
                         sslmode_explicit = true;
                     }
                     "sslrootcert" => sslrootcert = Some(val.to_string()),
+                    "sslcert" => sslcert = Some(val.to_string()),
+                    "sslkey" => sslkey = Some(val.to_string()),
+                    "sslcertmode" => send_client_cert = parse_sslcertmode(val)?,
                     "sslnegotiation" => sslnegotiation = parse_ssl_negotiation(val)?,
                     "replication" => replication = parse_replication_mode(val)?,
                     "connect_timeout" => {
@@ -350,6 +366,9 @@ impl ConnInfo {
             dbname,
             sslmode,
             sslrootcert,
+            sslcert,
+            sslkey,
+            send_client_cert,
             sslnegotiation,
             replication,
             connect_timeout,
@@ -371,6 +390,9 @@ impl ConnInfo {
         let mut sslmode_explicit = false;
         let mut replication = ReplicationMode::None;
         let mut sslrootcert: Option<String> = None;
+        let mut sslcert = None;
+        let mut sslkey = None;
+        let mut send_client_cert = true;
         let mut sslnegotiation = SslNegotiation::Postgres;
         let mut connect_timeout: u64 = 0;
         let mut keepalives = true;
@@ -464,6 +486,9 @@ impl ConnInfo {
                     sslmode_explicit = true;
                 }
                 "sslrootcert" => sslrootcert = Some(value),
+                "sslcert" => sslcert = Some(value),
+                "sslkey" => sslkey = Some(value),
+                "sslcertmode" => send_client_cert = parse_sslcertmode(&value)?,
                 "sslnegotiation" => sslnegotiation = parse_ssl_negotiation(&value)?,
                 "replication" => replication = parse_replication_mode(&value)?,
                 "connect_timeout" => {
@@ -511,6 +536,9 @@ impl ConnInfo {
             dbname,
             sslmode,
             sslrootcert,
+            sslcert,
+            sslkey,
+            send_client_cert,
             sslnegotiation,
             replication,
             connect_timeout,
@@ -627,11 +655,9 @@ fn parse_sslmode(s: &str) -> Result<SslMode, ReplicationError> {
 /// union over REL_14_STABLE..master, so a string written for a newer libpq still
 /// parses and a keyword absent from the reader's server is simply inert.
 ///
-/// `sslcert`/`sslkey`/`sslpassword`/`sslcertmode` are here despite being
-/// unhonourable (every rustls builder ends in `with_no_client_auth()`) because
-/// they fail **closed**: the server rejects the authentication loudly. Contrast
-/// `sslcrl`, which fails **open** — a revoked certificate would be silently
-/// accepted — so that one is in [`UNSUPPORTED_OPTIONS`].
+/// `sslpassword` is ignored because an encrypted client key fails to load.
+/// The parser honors `sslcertmode=disable` and rejects `sslcertmode=require`,
+/// which would require checking that the server requested a client certificate.
 ///
 /// That fail-open/fail-closed split is a *security* audit, and it is the only
 /// one this list has ever had. It says nothing about liveness, which is how
@@ -661,10 +687,7 @@ const IGNORED_OPTIONS: &[&str] = &[
     "servicefile",
     "ssl_max_protocol_version",
     "ssl_min_protocol_version", // only a TLSv1.3 floor is unhonourable
-    "sslcert",
-    "sslcertmode", // `require` only: no client certificate is ever sent
     "sslcompression",
-    "sslkey",
     "sslkeylogfile",
     "sslpassword",
     "sslsni",
@@ -695,6 +718,17 @@ const UNSUPPORTED_OPTIONS: &[&str] = &[
     "sslcrldir",
 ];
 
+fn parse_sslcertmode(value: &str) -> Result<bool, ReplicationError> {
+    if value == "require" {
+        return Err(ReplicationError::config(
+            "connection option \"sslcertmode=require\" is not supported by the native backend; \
+             ignoring it would silently weaken the connection \
+             (use the `libpq` backend, or remove it)",
+        ));
+    }
+    Ok(value != "disable")
+}
+
 /// Classify a connection option this parser does not implement.
 ///
 /// libpq rejects any keyword outside `PQconninfoOptions[]`: `conninfo_storeval`
@@ -707,10 +741,10 @@ const UNSUPPORTED_OPTIONS: &[&str] = &[
 fn check_unhandled(key: &str, value: &str) -> Result<(), ReplicationError> {
     // Unhonourable only in their strict form. The *value* is what makes these
     // unhonourable — `channel_binding=prefer` is fine — so it belongs in the
-    // message, and none of these four carry a secret.
+    // message, and none of these options carry a secret.
     let strict_form = match key {
-        // libpq validates these three with strcmp, so an exact match is correct.
-        "channel_binding" | "gssencmode" | "sslcertmode" => value == "require",
+        // libpq validates these two with strcmp, so an exact match is correct.
+        "channel_binding" | "gssencmode" => value == "require",
         // rustls is built with the `tls12` feature, so the floor is already
         // TLSv1.2 and every looser value is satisfied. Only a TLSv1.3 floor is
         // something we cannot promise. libpq compares with `pg_strcasecmp`
@@ -1129,9 +1163,6 @@ mod tests {
             "passfile=/x/.pgpass",
             "sslsni=1",
             "sslcompression=0",
-            // Unhonourable but fail-CLOSED: the server rejects the auth loudly.
-            "sslcert=/etc/ssl/client.crt",
-            "sslkey=/etc/ssl/client.key",
             "gsslib=gssapi",
             "krbsrvname=postgres",
             "load_balance_hosts=random",
@@ -1141,7 +1172,6 @@ mod tests {
             // Value-sensitive: the loose forms are all satisfiable.
             "channel_binding=prefer",
             "gssencmode=disable",
-            "sslcertmode=disable",
             "ssl_min_protocol_version=TLSv1.2",
             "ssl_min_protocol_version=tlsv1.2",
             "ssl_min_protocol_version=TLSv1",
@@ -1656,7 +1686,7 @@ mod tests {
         assert!(!result.is_empty());
     }
 
-    // === sslrootcert parsing ===
+    // === TLS certificate options ===
 
     #[test]
     fn test_parse_uri_sslrootcert() {
@@ -1697,6 +1727,42 @@ mod tests {
     fn test_parse_key_value_sslrootcert_quoted() {
         let ci = ConnInfo::parse("host=localhost sslrootcert='/path with spaces/ca.pem'").unwrap();
         assert_eq!(ci.sslrootcert, Some("/path with spaces/ca.pem".to_string()));
+    }
+
+    #[test]
+    fn test_parse_client_certificate_paths() {
+        for dsn in [
+            "postgresql://user@host/db?sslcert=/client%20cert.pem&sslkey=/client%20key.pem",
+            "host=localhost sslcert='/client cert.pem' sslkey='/client key.pem'",
+        ] {
+            let ci = ConnInfo::parse(dsn).unwrap();
+            assert_eq!(ci.sslcert.as_deref(), Some("/client cert.pem"));
+            assert_eq!(ci.sslkey.as_deref(), Some("/client key.pem"));
+            assert!(ci.send_client_cert);
+        }
+    }
+
+    #[test]
+    fn test_parse_client_certificate_requires_both_paths() {
+        for (dsn, missing) in [
+            ("postgresql://user@host/db?sslcert=/cert.pem", "sslkey"),
+            ("postgresql://user@host/db?sslkey=/key.pem", "sslcert"),
+            ("host=localhost sslcert=/cert.pem", "sslkey"),
+            ("host=localhost sslkey=/key.pem", "sslcert"),
+        ] {
+            let err = ConnInfo::parse(dsn).unwrap_err();
+            assert!(err.to_string().contains(missing), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_parse_client_certificate_mode_disable() {
+        for dsn in [
+            "postgresql://user@host/db?sslcert=/cert.pem&sslkey=/key.pem&sslcertmode=disable",
+            "host=localhost sslcert=/cert.pem sslkey=/key.pem sslcertmode=disable",
+        ] {
+            assert!(!ConnInfo::parse(dsn).unwrap().send_client_cert);
+        }
     }
 
     // === sslnegotiation parsing ===
